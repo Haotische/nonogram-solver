@@ -6,7 +6,7 @@
 // <id>/solution.txt under MAKEFUN_OUTPUT_DIR (default /output): one line per row of '#'
 // (filled) and '.' (empty), a newline after each line.
 //
-// Method, per puzzle, inside a wall slice proportional to its area:
+// Method, per puzzle, with fixed work budgets:
 //   1. Row-sequential search: rows are generated top to bottom under their clue
 //      automata while every column carries an automaton state plus a table of
 //      whether that state can still complete its clue in the rows remaining.
@@ -16,18 +16,10 @@
 //      tries every unknown cell both ways and adopts what survives; whatever
 //      stays unknown is settled by depth-first search with probing at every
 //      node, branching on a cell of the most constrained line.
-//   Big puzzles (area >= 3000) take a different pipeline: a quick
-//   row-sequential dive, then line-snap local search (seeded chains minimizing
-//   the sum of exact per-line DP distances), then the probing search with
-//   whatever counted budget remains. On the practice set the 60–70 tier still
-//   does not finish — the snap search descends to ~150–200 total DP distance
-//   but never to 0 — so those instances keep the no-points fallback.
-// All work limits are counted (generation steps, line solves), never the clock;
-// the wall clock is read only as a brake so the run stays inside the 60 s set
-// budget on a slow machine. An instance the searches cannot finish (on the
-// practice set: none of the six smaller ones) is answered with the partial
-// grid, unknowns written empty — a valid-format answer worth no points,
-// exactly like the house baseline's fallback.
+//   Big puzzles (area >= 3000) alternate weighted line projections between a
+//   row-valid grid and a column-valid grid. Restarts perturb the best pair,
+//   and an exact search unlocks rectangles around sparse disagreements.
+// Search limits are fixed counts. Unfinished instances get a best-effort grid.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -184,12 +176,12 @@ class Budget {
 
 // Returns 'solved' | 'stuck' | 'contradiction' | 'out' (budget spent).
 // grid is updated in place. dirtyRows/dirtyCols are Uint8Array flags consumed by the call.
-function propagate(p, grid, dirtyRows, dirtyCols, budget) {
+function propagate(p, grid, dirtyRows, dirtyCols, budget, checkComplete = false, memo) {
   const { W, H, rowClues, colClues } = p;
-  const rowBuf = new Int8Array(W);
-  const rowOut = new Int8Array(W);
-  const colBuf = new Int8Array(H);
-  const colOut = new Int8Array(H);
+  const rowBuf = memo?.rowBuf ?? new Int8Array(W);
+  const rowOut = memo?.rowOut ?? new Int8Array(W);
+  const colBuf = memo?.colBuf ?? new Int8Array(H);
+  const colOut = memo?.colOut ?? new Int8Array(H);
   for (;;) {
     let anyDirty = false;
     for (let y = 0; y < H; y++) {
@@ -202,9 +194,9 @@ function propagate(p, grid, dirtyRows, dirtyCols, budget) {
         rowBuf[x] = grid[base + x];
         if (rowBuf[x] === UNKNOWN) unknown++;
       }
-      if (unknown === 0) continue;
+      if (unknown === 0 && !checkComplete) continue;
       if (!budget.spend(1)) return 'out';
-      if (!solveLineInto(rowBuf, rowClues[y], rowOut)) return 'contradiction';
+      if (!(memo ? memo.solve(y, rowBuf, rowClues[y], rowOut) : solveLineInto(rowBuf, rowClues[y], rowOut))) return 'contradiction';
       for (let x = 0; x < W; x++) {
         if (rowOut[x] !== rowBuf[x]) {
           grid[base + x] = rowOut[x];
@@ -221,9 +213,9 @@ function propagate(p, grid, dirtyRows, dirtyCols, budget) {
         colBuf[y] = grid[y * W + x];
         if (colBuf[y] === UNKNOWN) unknown++;
       }
-      if (unknown === 0) continue;
+      if (unknown === 0 && !checkComplete) continue;
       if (!budget.spend(1)) return 'out';
-      if (!solveLineInto(colBuf, colClues[x], colOut)) return 'contradiction';
+      if (!(memo ? memo.solve(H + x, colBuf, colClues[x], colOut) : solveLineInto(colBuf, colClues[x], colOut))) return 'contradiction';
       for (let y = 0; y < H; y++) {
         if (colOut[y] !== colBuf[y]) {
           grid[y * W + x] = colOut[y];
@@ -278,7 +270,7 @@ function verify(p, grid) {
 // ---------------------------------------------------------------------------
 
 // Returns 'solved' | 'stuck' | 'contradiction' | 'out'; grid updated in place.
-function probe(p, grid, budget, deadline) {
+function probe(p, grid, budget) {
   const { W, H } = p;
   const dr0 = new Uint8Array(H).fill(1);
   const dc0 = new Uint8Array(W).fill(1);
@@ -288,7 +280,7 @@ function probe(p, grid, budget, deadline) {
     let moved = false;
     for (let cell = 0; cell < grid.length; cell++) {
       if (grid[cell] !== UNKNOWN) continue;
-      if (budget.left <= 0 || Date.now() > deadline) return 'out';
+      if (budget.left <= 0) return 'out';
       const cy = (cell / W) | 0;
       const cx = cell % W;
       const a = grid.slice();
@@ -390,19 +382,18 @@ function branchCell(p, grid) {
 }
 
 // Depth-first search from a propagated, stuck grid. Returns a solved grid or null.
-// `deadline` is a wall-clock brake (ms epoch); the counted budget is the real limit.
-function dfs(p, grid, budget, deadline) {
+function dfs(p, grid, budget) {
   const { W, H } = p;
   const cell = branchCell(p, grid);
   if (cell < 0) return null;
   for (const v of [FILLED, EMPTY]) {
-    if (budget.left <= 0 || Date.now() > deadline) return null;
+    if (budget.left <= 0) return null;
     const g = grid.slice();
     g[cell] = v;
-    const status = probe(p, g, budget, deadline);
+    const status = probe(p, g, budget);
     if (status === 'solved') return g;
     if (status === 'stuck') {
-      const r = dfs(p, g, budget, deadline);
+      const r = dfs(p, g, budget);
       if (r) return r;
     }
     if (status === 'out') return null;
@@ -434,95 +425,6 @@ function unflipVertical(p, grid) {
 }
 
 // ---------------------------------------------------------------------------
-// Line-snap local search (the big-tier attack).
-//
-// State: a complete binary grid. Energy: the sum over every row and column of
-// the line's DP distance — the minimum number of cell flips that would make
-// that line, on its own, satisfy its clue (exact, via the line automaton).
-// Energy 0 is exactly a solution. A move picks a violated line and resamples
-// its pattern from the automaton's own distribution, weighted toward the
-// current bits (weight MW per mismatching cell), then accepts by the exact
-// energy delta under a cooling schedule. Everything is driven by a seeded
-// PRNG and a counted move budget, so runs are byte-identical; the wall clock
-// is only a brake. On the 60–70 tier this descends from ~900 to ~130–200 but
-// has never reached 0 in testing — it is a best-effort phase behind the exact
-// solvers, kept because any grid it does finish is a full 100,000 points.
-// ---------------------------------------------------------------------------
-
-// Restricted-state line automaton: state j * (maxRun + 2) + r means j blocks
-// are closed and the current open run has length r (0 = between blocks).
-function buildSnapLine(clue) {
-  const k = clue.length;
-  const maxRun = k === 0 ? 0 : Math.max(...clue);
-  const stride = maxRun + 2;
-  const S = (k + 1) * stride;
-  const onEmpty = new Int32Array(S).fill(-1);
-  const onFill = new Int32Array(S).fill(-1);
-  const accept = new Uint8Array(S);
-  for (let j = 0; j <= k; j++) {
-    for (let r = 0; r <= maxRun; r++) {
-      const s = j * stride + r;
-      if (r === 0) {
-        onEmpty[s] = s;
-        if (j < k) onFill[s] = j * stride + 1;
-      } else if (j < k) {
-        if (r === clue[j]) onEmpty[s] = (j + 1) * stride;
-        if (r < clue[j]) onFill[s] = j * stride + r + 1;
-      }
-      accept[s] = r === 0 ? (j === k ? 1 : 0) : j === k - 1 && r === clue[j] ? 1 : 0;
-    }
-  }
-  return { S, onEmpty, onFill, accept };
-}
-
-// Min Hamming distance from bits[0..L) to any valid pattern of the line.
-// dp is a scratch Float64Array of (L + 1) * S.
-function snapLineDist(line, bits, L, dp) {
-  const { S, onEmpty, onFill, accept } = line;
-  const INF = 1e9;
-  for (let s = 0; s < S; s++) dp[L * S + s] = accept[s] ? 0 : INF;
-  for (let i = L - 1; i >= 0; i--) {
-    const b = bits[i];
-    const row = i * S, nxt = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
-      let best = INF;
-      const te = onEmpty[s], tf = onFill[s];
-      if (te >= 0) { const c = b + dp[nxt + te]; if (c < best) best = c; }
-      if (tf >= 0) { const c = 1 - b + dp[nxt + tf]; if (c < best) best = c; }
-      dp[row + s] = best;
-    }
-  }
-  return dp[0];
-}
-
-// Sample a valid pattern from the automaton's distribution: each cell whose
-// sampled value differs from the current bit costs a factor MW (0 < MW < 1).
-// Writes into pat (length L), returns it.
-function snapSample(line, bits, L, MW, rng, dp, pat) {
-  const { S, onEmpty, onFill, accept } = line;
-  for (let s = 0; s < S; s++) dp[L * S + s] = accept[s] ? 1 : 0;
-  for (let i = L - 1; i >= 0; i--) {
-    const w0 = bits[i] ? MW : 1, w1 = bits[i] ? 1 : MW;
-    const row = i * S, nxt = (i + 1) * S;
-    for (let s = 0; s < S; s++) {
-      let sum = 0;
-      const te = onEmpty[s], tf = onFill[s];
-      if (te >= 0) sum += w0 * dp[nxt + te];
-      if (tf >= 0) sum += w1 * dp[nxt + tf];
-      dp[row + s] = sum;
-    }
-  }
-  let s = 0;
-  for (let i = 0; i < L; i++) {
-    const te = onEmpty[s], tf = onFill[s];
-    const w0 = te >= 0 ? (bits[i] ? MW : 1) * dp[(i + 1) * S + te] : 0;
-    const w1 = tf >= 0 ? (bits[i] ? 1 : MW) * dp[(i + 1) * S + tf] : 0;
-    if (w0 + w1 <= 0) { pat[i] = 0; if (te >= 0) s = te; continue; }
-    if (rng() * (w0 + w1) < w1) { pat[i] = 1; s = tf; } else { pat[i] = 0; s = te; }
-  }
-  return pat;
-}
-
 function mulberry32(seed) {
   let a = seed >>> 0;
   return function () {
@@ -533,151 +435,378 @@ function mulberry32(seed) {
   };
 }
 
-// One snap chain: `moves` counted moves from a sampled start. Returns
-// { bits, cost } with the best grid seen (cost = total DP distance).
-function snapChain(p, rowLines, colLines, moves, seed, deadline) {
-  const { W, H } = p;
-  const rng = mulberry32(seed);
-  const MW = 0.12;
-  const maxL = Math.max(W, H);
-  const maxS = Math.max(...rowLines.map((l) => l.S), ...colLines.map((l) => l.S));
-  const dpD = new Float64Array((maxL + 1) * maxS);
-  const dpW = new Float64Array((maxL + 1) * maxS);
-  const bits = new Uint8Array(maxL);
-  const pat = new Uint8Array(maxL);
-  const grid = new Uint8Array(W * H);
-  // Start: sample each row from the uniform pattern distribution (MW = 1).
-  for (let y = 0; y < H; y++) {
-    snapSample(rowLines[y], bits, W, 1, rng, dpW, pat);
-    for (let x = 0; x < W; x++) grid[y * W + x] = pat[x];
+// Nearest binary line to a real vector. Each black cell contributes 2*z-1
+// to the negative squared distance, so maximize the sum over chosen blocks.
+// A block starts at its packed position plus a nondecreasing slack offset.
+function projectionLine(clue, length) {
+  const start = new Int16Array(clue.length);
+  let packed = 0;
+  for (let j = 0; j < clue.length; j++) {
+    start[j] = packed;
+    packed += clue[j] + 1;
   }
-  const rowDist = new Int32Array(H), colDist = new Int32Array(W);
-  let total = 0;
-  for (let y = 0; y < H; y++) { for (let x = 0; x < W; x++) bits[x] = grid[y * W + x]; rowDist[y] = snapLineDist(rowLines[y], bits, W, dpD); total += rowDist[y]; }
-  for (let x = 0; x < W; x++) { for (let y = 0; y < H; y++) bits[y] = grid[y * W + x]; colDist[x] = snapLineDist(colLines[x], bits, H, dpD); total += colDist[x]; }
-  let best = total;
-  const bestGrid = Uint8Array.from(grid);
-  for (let m = 0; m < moves; m++) {
-    if (total === 0) break;
-    if ((m & 4095) === 0 && Date.now() > deadline) break;
-    const T = 0.9 * Math.pow(0.02 / 0.9, m / moves);
-    if (rng() < 0.5) {
-      const y = (rng() * H) | 0;
-      if (rowDist[y] === 0 && rng() < 0.9) continue;
-      for (let x = 0; x < W; x++) bits[x] = grid[y * W + x];
-      snapSample(rowLines[y], bits, W, MW, rng, dpW, pat);
-      let delta = -rowDist[y];
-      const changed = [];
-      for (let x = 0; x < W; x++) if (pat[x] !== bits[x]) changed.push(x);
-      const oldCol = changed.map((x) => colDist[x]);
-      for (const x of changed) grid[y * W + x] = pat[x];
-      for (let j = 0; j < changed.length; j++) {
-        const x = changed[j];
-        for (let yy = 0; yy < H; yy++) bits[yy] = grid[yy * W + x];
-        const nd = snapLineDist(colLines[x], bits, H, dpD);
-        delta += nd - oldCol[j];
-        changed[j] = [x, nd];
-      }
-      if (delta <= 0 || rng() < Math.exp(-delta / T)) {
-        for (const [x, nd] of changed) colDist[x] = nd;
-        rowDist[y] = 0;
-        total += delta;
-        if (total < best) { best = total; bestGrid.set(grid); }
+  return { clue, start, stride: length - packed + 2 };
+}
+
+function projectLine(input, offset, step, length, line, out, prefix, dp, take) {
+  const { clue, start, stride } = line;
+  prefix[0] = 0;
+  for (let i = 0, cell = offset; i < length; i++, cell += step) {
+    prefix[i + 1] = prefix[i] + input[cell];
+    out[cell] = 0;
+  }
+  // All feasible patterns have the same black count, so the -1 term cancels.
+  for (let j = 0; j < clue.length; j++) {
+    const row = j * stride;
+    const len = clue[j];
+    let best = -Infinity;
+    for (let s = 0; s < stride; s++) {
+      const begin = start[j] + s;
+      const value = prefix[begin + len] - prefix[begin] + (j === 0 ? 0 : dp[row - stride + s]);
+      if (value > best) {
+        best = value;
+        take[row + s] = s;
       } else {
-        for (const [x] of changed) grid[y * W + x] ^= 1;
+        take[row + s] = take[row + s - 1];
       }
-    } else {
-      const x = (rng() * W) | 0;
-      if (colDist[x] === 0 && rng() < 0.9) continue;
-      for (let y = 0; y < H; y++) bits[y] = grid[y * W + x];
-      snapSample(colLines[x], bits, H, MW, rng, dpW, pat);
-      let delta = -colDist[x];
-      const changed = [];
-      for (let y = 0; y < H; y++) if (pat[y] !== bits[y]) changed.push(y);
-      const oldRow = changed.map((y) => rowDist[y]);
-      for (const y of changed) grid[y * W + x] = pat[y];
-      for (let j = 0; j < changed.length; j++) {
-        const y = changed[j];
-        for (let xx = 0; xx < W; xx++) bits[xx] = grid[y * W + xx];
-        const nd = snapLineDist(rowLines[y], bits, W, dpD);
-        delta += nd - oldRow[j];
-        changed[j] = [y, nd];
+      dp[row + s] = best;
+    }
+  }
+  let slack = stride - 1;
+  for (let j = clue.length - 1; j >= 0; j--) {
+    slack = take[j * stride + slack];
+    let cell = offset + (start[j] + slack) * step;
+    for (let k = 0; k < clue[j]; k++, cell += step) out[cell] = 1;
+  }
+}
+
+// Freeze agreements outside a neighborhood of the current mismatches.
+// Search the remaining cells, with a small fixed cap per neighborhood.
+function closeAgreement(p, a, b) {
+  const { W, H } = p;
+  const mismatches = [];
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) mismatches.push(i);
+  const budget = new Budget(65000);
+  let nodes = 0;
+  function search(grid, rows, cols) {
+    if (++nodes > 1200 || budget.left <= 0) return null;
+    const status = propagate(p, grid, rows, cols, budget);
+    if (status === 'solved') return grid;
+    if (status !== 'stuck') return null;
+    const cell = branchCell(p, grid);
+    const preferred = a[cell] ? FILLED : EMPTY;
+    for (const value of [preferred, 3 - preferred]) {
+      const next = grid.slice();
+      next[cell] = value;
+      rows.fill(0);
+      cols.fill(0);
+      rows[(cell / W) | 0] = 1;
+      cols[cell % W] = 1;
+      const solved = search(next, rows, cols);
+      if (solved) return solved;
+    }
+    return null;
+  }
+  for (const radius of [1, 2, 3, 5, 8, 12, 17]) {
+    if (budget.left <= 0) break;
+    nodes = 0;
+    const grid = Int8Array.from(a, value => value ? FILLED : EMPTY);
+    for (const cell of mismatches) {
+      const x = cell % W;
+      const y = (cell / W) | 0;
+      for (let k = -radius; k <= radius; k++) {
+        if (x + k >= 0 && x + k < W) grid[cell + k] = UNKNOWN;
+        if (y + k >= 0 && y + k < H) for (let dx = Math.max(-radius, -x); dx <= Math.min(radius, W - x - 1); dx++) grid[cell + k * W + dx] = UNKNOWN;
       }
-      if (delta <= 0 || rng() < Math.exp(-delta / T)) {
-        for (const [y, nd] of changed) rowDist[y] = nd;
-        colDist[x] = 0;
-        total += delta;
-        if (total < best) { best = total; bestGrid.set(grid); }
-      } else {
-        for (const [y] of changed) grid[y * W + x] ^= 1;
+    }
+    const solved = search(grid, new Uint8Array(H).fill(1), new Uint8Array(W).fill(1));
+    if (solved) return solved;
+  }
+  return null;
+}
+
+// Keep two grids, one always satisfying rows and the other columns. Optimize
+// their agreement by replacing a complete line with its weighted best response.
+// Repeatedly penalize disagreements to leave a local minimum.
+function agreementSearch(p, seed, attempts) {
+  const { W, H } = p;
+  const size = W * H;
+  const rng = mulberry32(seed);
+  const lines = p.rowClues.map((clue, y) => ({offset: y * W, step: 1, length: W, line: projectionLine(clue, W)}))
+    .concat(p.colClues.map((clue, x) => ({offset: x, step: W, length: H, line: projectionLine(clue, H)})));
+  const a = new Uint8Array(size);
+  const b = new Uint8Array(size);
+  const best = new Int8Array(size); const bestB = new Uint8Array(size);
+  const weight = new Float64Array(size);
+  const input = new Float64Array(size);
+  const prefix = new Float64Array(Math.max(W,H) + 1);
+  const capacity = Math.max(...lines.map(({line}) => line.clue.length * line.stride));
+  const dp = new Float64Array(capacity);
+  const take = new Int16Array(capacity);
+  let bestGap = size + 1;
+  function update(index, other, own, noise, checkAgreement = false) {
+    const {offset, step, length, line} = lines[index];
+    if (checkAgreement) { let same=true; for(let pos=0,i=offset;pos<length;pos++,i+=step) if(other[i]!==own[i]) {same=false;break;} if(same) {for(let pos=0;pos<length;pos++)rng();return;} }
+    for (let pos = 0, i = offset; pos < length; pos++, i += step) {
+      input[i] = (2 * other[i] - 1) * weight[i] + noise * (rng() - 0.5);
+    }
+    projectLine(input, offset, step, length, line, own, prefix, dp, take);
+  }
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    weight.fill(1);
+    for (let i = 0; i < size; i++) a[i] = (attempt % 9 === 0 || rng() < (0.02 + (attempt % 9) * 0.009)) ? (rng() < 0.5 ? 0 : 1) : (best[i] === FILLED ? 1 : 0);
+    if (attempt < 18 || bestGap > 56) { for (let x = 0; x < W; x++) update(H + x, a, b, 0.25); } else { b.set(bestB); const radius = 1 + attempt % 5; for(let i=0;i<size;i++) if ((best[i]===FILLED?1:0)!==bestB[i]) { const x=i%W; const y=(i/W)|0; for(let d=-radius;d<=radius;d++){ if(x+d>=0&&x+d<W&&rng()<0.3)b[i+d]^=1; if(y+d>=0&&y+d<H&&rng()<0.3)b[i+d*W]^=1; } weight[i]=1+attempt%4; } }
+    for (let sweep = 0; sweep < 360; sweep++) {
+      const noise = 0.25 + (sweep % 19 === 0 ? 0.4 : 0);
+      for (let y = 0; y < H; y++) update(y, b, a, noise, sweep > 0);
+      for (let x = 0; x < W; x++) update(H + x, a, b, noise, sweep > 0);
+      let gap = 0;
+      for (let i = 0; i < size; i++) {
+        const mismatch = a[i] ^ b[i];
+        gap += mismatch;
+        weight[i] = 1 + 0.99 * (weight[i] - 1) + mismatch * 0.18;
+      }
+      if (gap < bestGap) {
+        bestGap = gap; bestB.set(b);
+        for (let i = 0; i < size; i++) best[i] = a[i] ? FILLED : EMPTY;
+        if (gap === 0 && verify(p, best)) return { grid: best, solved: true };
+        if (gap <= 16) {
+          const found = closeAgreement(p, a, b);
+          if (found && verify(p, found)) return { grid: found, solved: true };
+        }
       }
     }
   }
-  return { bits: bestGrid, cost: best };
+  if (process.env.NONOGRAM_DIAGNOSTICS === '1') console.error(`${W}x${H} agreement gap ${bestGap}`);
+  return { grid: best, solved: false, columnGrid: bestB };
 }
 
-// Big-tier pipeline: a quick row-generation dive (easy instances of the tier
-// still fall to it), then two snap chains, then the exact probing search with
-// whatever counted budget remains. Returns a complete grid or null.
-function solveBig(p, budget, deadline, seedBase) {
-  const quick = rowSolveEntry(p, 800_000, deadline);
-  if (quick) return quick;
-  if (Date.now() > deadline) return null;
-  const rowLines = p.rowClues.map(buildSnapLine);
-  const colLines = p.colClues.map(buildSnapLine);
-  let best = null;
-  for (let c = 0; c < 2; c++) {
-    const r = snapChain(p, rowLines, colLines, 18_000, seedBase + c * 7919, deadline);
-    if (!best || r.cost < best.cost) best = r;
-    if (best.cost === 0) break;
-    if (Date.now() > deadline) break;
+// Sum-product on the line's placement DAG. State (block, position) can skip
+// a white cell or place the next run and its mandatory white separator.
+// Each path represents one legal pattern, weighted by incoming messages.
+function beliefLine(clue, cells, incoming, result, scratch) {
+  const length = cells.length;
+  const stride = length + 1;
+  const count = clue.length;
+  const states = (count + 1) * stride;
+  const { forward, backward, white, black, weights, filledDelta, emptyMass } = scratch;
+  forward.fill(0, 0, states);
+  backward.fill(0, 0, states);
+  for (let i = 0; i < length; i++) {
+    white[i] = cells[i] === UNKNOWN ? 1 - incoming[i] : Number(cells[i] === EMPTY);
+    black[i] = cells[i] === UNKNOWN ? incoming[i] : Number(cells[i] === FILLED);
   }
-  if (best && best.cost === 0) {
-    const out = new Int8Array(p.W * p.H);
-    for (let i = 0; i < out.length; i++) out[i] = best.bits[i] === 1 ? FILLED : EMPTY;
-    if (verify(p, out)) return out;
+  for (let j = 0; j < count; j++) {
+    const run = clue[j];
+    const separator = j + 1 < count ? 1 : 0;
+    const jump = run + separator;
+    const row = j * stride;
+    for (let i = 0; i + jump <= length; i++) {
+      let mass = separator ? white[i + run] : 1;
+      for (let k = i; k < i + run; k++) mass *= black[k];
+      weights[row + i] = mass;
+    }
   }
-  if (budget.left <= 0 || Date.now() > deadline) return null;
-  // Exact fallback on this tier gets a capped sub-budget: the full line
-  // budget here has never finished a big instance (the kit's own reference
-  // search failed in 35+ minutes), and the seconds are worth more as wall
-  // margin. A capped probe still catches an atypically easy instance.
-  const sub = new Budget(Math.min(30_000, budget.left));
-  const grid = new Int8Array(p.W * p.H);
-  const status = probe(p, grid, sub, deadline);
-  let found = null;
-  if (status === 'solved') found = grid;
-  else if (status === 'stuck') found = dfs(p, grid, sub, deadline);
-  budget.spend(sub.used);
+  forward[0] = 1;
+  for (let j = 0; j <= count; j++) {
+    const row = j * stride;
+    const jump = j < count ? clue[j] + Number(j + 1 < count) : length + 1;
+    for (let i = 0; i < length; i++) {
+      const at = row + i;
+      const mass = forward[at];
+      forward[at + 1] += mass * white[i];
+      if (i + jump <= length) forward[at + stride + jump] += mass * weights[at];
+    }
+  }
+  const total = forward[states - 1];
+  if (!(total > 0)) return false;
+  backward[states - 1] = 1;
+  filledDelta.fill(0, 0, stride);
+  emptyMass.fill(0, 0, length);
+  for (let j = count; j >= 0; j--) {
+    const row = j * stride;
+    const run = clue[j];
+    const separator = j + 1 < count ? 1 : 0;
+    const jump = j < count ? run + separator : length + 1;
+    for (let i = length - 1; i >= 0; i--) {
+      const at = row + i;
+      const skip = white[i] * backward[at + 1];
+      let place = 0;
+      if (i + jump <= length) {
+        place = weights[at] * backward[at + stride + jump];
+        const mass = forward[at] * place;
+        filledDelta[i] += mass;
+        filledDelta[i + run] -= mass;
+        if (separator) emptyMass[i + run] += mass;
+      }
+      backward[at] = skip + place;
+      emptyMass[i] += forward[at] * skip;
+    }
+  }
+  let filledMass = 0;
+  for (let i = 0; i < length; i++) {
+    filledMass += filledDelta[i];
+    if (cells[i] !== UNKNOWN) continue;
+    // Divide out the input for this cell to get the factor-to-cell message.
+    const filled = Math.max(0, filledMass) / black[i];
+    const empty = emptyMass[i] / white[i];
+    const norm = filled + empty;
+    result[i] = norm > 0 ? filled / norm : 0.5;
+  }
+  return true;
+}
+
+function bpSearch(p, nodeCap, initial, guide) {
+  const { W, H } = p;
+  const size = W * H;
+  const rows = new Uint8Array(H).fill(1);
+  const cols = new Uint8Array(W).fill(1);
+  // A branch still runs exact propagation to a fixed point. Cap the search
+  // by nodes, with a separate, generous ceiling on total line work.
+  const budget = new Budget(nodeCap * (W + H));
+  const lines = p.rowClues.map((clue, y) => ({ clue, start: y * W, step: 1, length: W }))
+    .concat(p.colClues.map((clue, x) => ({ clue, start: x, step: W, length: H })));
+  const capacity = Math.max(...lines.map(({ clue, length }) => (clue.length + 1) * (length + 1)));
+  const maxLength = Math.max(W, H);
+  const scratch = {
+    forward: new Float64Array(capacity), backward: new Float64Array(capacity),
+    weights: new Float64Array(capacity), white: new Float64Array(maxLength),
+    black: new Float64Array(maxLength), emptyMass: new Float64Array(maxLength),
+    filledDelta: new Float64Array(maxLength + 1),
+  };
+  const rowCells = new Int8Array(W);
+  const colCells = new Int8Array(H);
+  const incoming = new Float64Array(maxLength);
+  const outgoing = new Float64Array(maxLength);
+  let nodes = 0;
+  let deepest = 0;
+  const cache = Array.from({ length: W + H }, () => new Map());
+  const memo = {
+    rowBuf: new Int8Array(W), rowOut: new Int8Array(W),
+    colBuf: new Int8Array(H), colOut: new Int8Array(H),
+    solve(index, cells, clue, output) {
+      const key = String.fromCharCode(...cells);
+      const lineCache = cache[index];
+      const match = lineCache.get(key);
+      if (match !== undefined) {
+        if (match === null) return false;
+        output.set(match);
+        return true;
+      }
+      const valid = solveLineInto(cells, clue, output);
+      if (lineCache.size >= 512) lineCache.clear();
+      lineCache.set(key, valid ? output.slice() : null);
+      return valid;
+    },
+  };
+
+  function rankCells(grid, rowMessage, colMessage, iterations) {
+    for (let sweep = 0; sweep < iterations; sweep++) {
+      for (let l = 0; l < lines.length; l++) {
+        const { clue, start, step, length } = lines[l];
+        const isRow = l < H;
+        const cells = isRow ? rowCells : colCells;
+        const source = isRow ? colMessage : rowMessage;
+        const target = isRow ? rowMessage : colMessage;
+        let unknown = 0;
+        for (let i = 0, at = start; i < length; i++, at += step) {
+          cells[i] = grid[at];
+          const message = source[at];
+          if (guide) {
+            const prior = guide[at];
+            const filled = message * prior;
+            const empty = (1 - message) * (1 - prior);
+            incoming[i] = filled / (filled + empty);
+          } else {
+            incoming[i] = message;
+          }
+          unknown += Number(cells[i] === UNKNOWN);
+        }
+        if (unknown === 0) continue;
+        if (!beliefLine(clue, cells, incoming, outgoing, scratch)) return null;
+        for (let i = 0, at = start; i < length; i++, at += step) {
+          if (cells[i] !== UNKNOWN) continue;
+          const probability = Math.max(0.005, Math.min(0.995, outgoing[i]));
+          target[at] = 0.35 * target[at] + 0.65 * probability;
+        }
+      }
+    }
+    const ranked = [];
+    const uncertainty = new Float64Array(size);
+    for (let i = 0; i < size; i++) {
+      if (grid[i] !== UNKNOWN) continue;
+      const prior = guide ? guide[i] : 0.5;
+      const filled = rowMessage[i] * colMessage[i] * prior;
+      const empty = (1 - rowMessage[i]) * (1 - colMessage[i]) * (1 - prior);
+      uncertainty[i] = Math.abs(filled / (filled + empty) - 0.5);
+      ranked.push(i);
+    }
+    ranked.sort((a, b) => uncertainty[a] - uncertainty[b] || a - b);
+    return ranked;
+  }
+
+  function dfsBelief(grid, rowPrior, colPrior, depth, parentRanking, nextIndex = 0) {
+    if (nodes >= nodeCap || budget.left <= 0) return null;
+    nodes++;
+    deepest = Math.max(deepest, depth);
+    const status = propagate(p, grid, rows, cols, budget, true, memo);
+    if (status === 'solved') return grid;
+    if (status !== 'stuck') return null;
+    // Reuse the parent messages between refreshes. Exact propagation above
+    // still processes every branch to a fixed point, including contradictions.
+    const refresh = depth === 0 || (nodes & 63) === 0;
+    const rowMessage = refresh ? rowPrior.slice() : rowPrior;
+    const colMessage = refresh ? colPrior.slice() : colPrior;
+    const ranking = refresh ? rankCells(grid, rowMessage, colMessage, depth === 0 ? 8 : 1) : parentRanking;
+    if (!ranking) return null;
+    let index = refresh ? 0 : nextIndex;
+    while (index < ranking.length && grid[ranking[index]] !== UNKNOWN) index++;
+    if (index === ranking.length) return null;
+    const cell = ranking[index];
+    const prior = guide ? guide[cell] : 0.5;
+    const filled = rowMessage[cell] * colMessage[cell] * prior;
+    const empty = (1 - rowMessage[cell]) * (1 - colMessage[cell]) * (1 - prior);
+    const preferred = filled >= empty ? FILLED : EMPTY;
+    for (const value of [preferred, 3 - preferred]) {
+      const child = grid.slice();
+      child[cell] = value;
+      rows.fill(0);
+      cols.fill(0);
+      rows[(cell / W) | 0] = 1;
+      cols[cell % W] = 1;
+      const found = dfsBelief(child, rowMessage, colMessage, depth + 1, ranking, index + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+  const neutral = new Float64Array(size).fill(0.5);
+  const found = dfsBelief(initial ?? new Int8Array(size), neutral, neutral, 0);
+  if (process.env.NONOGRAM_DIAGNOSTICS === '1') {
+    console.error(`${W}x${H} BP explored ${nodes} nodes, depth ${deepest}, solved ${Boolean(found)}`);
+  }
   return found;
 }
 
-// One puzzle, inside its own wall slice (a share of the set's wall, so no
-// single puzzle can starve the rest): row-sequential search on both vertical
-// orientations first (counted steps), then probing depth-first search with
-// the remaining counted line budget.
-function solvePuzzle(p, budget, deadline, stepCap) {
+// Search agreement on large instances and use row generation and probing
+// on smaller ones. Every solver has fixed work limits.
+function solvePuzzle(p, budget, stepCap) {
   if (p.W * p.H >= 3000) {
-    // Big tier: the v2 pipeline (quick dive, snap chains, exact fallback).
-    const seedBase = 1000003 + p.W * 131 + p.H * 17;
-    const g = solveBig(p, budget, deadline, seedBase);
-    if (g) return { grid: g, solved: true };
-    return { grid: new Int8Array(p.W * p.H), solved: false };
+    return agreementSearch(p, 1000003 + p.W * 131 + p.H * 17, p.W * p.H < 4200 ? 31 : 11);
   }
-  const viaRows = rowSolveEntry(p, stepCap, deadline);
+  const viaRows = rowSolveEntry(p, stepCap);
   if (viaRows) return { grid: viaRows, solved: true };
-  if (Date.now() <= deadline) {
+  {
     const flipped = flipVertical(p);
-    const viaFlip = rowSolveEntry(flipped, stepCap, deadline);
+    const viaFlip = rowSolveEntry(flipped, stepCap);
     if (viaFlip) return { grid: unflipVertical(p, viaFlip), solved: true };
   }
-  if (budget.left <= 0 || Date.now() > deadline) return { grid: new Int8Array(p.W * p.H), solved: false };
+  if (budget.left <= 0) return { grid: new Int8Array(p.W * p.H), solved: false };
   const { W, H } = p;
   const grid = new Int8Array(W * H);
-  const status = probe(p, grid, budget, deadline);
+  const status = probe(p, grid, budget);
   if (status === 'solved') return { grid, solved: true };
   if (status !== 'stuck') return { grid, solved: false };
-  const found = dfs(p, grid, budget, deadline);
+  const found = dfs(p, grid, budget);
   if (found) return { grid: found, solved: true };
   return { grid, solved: false };
 }
@@ -743,7 +872,7 @@ function columnTables(clue, H) {
 // Solve with rows as the generation direction. Returns a complete grid or null
 // (budget spent / brake hit / no solution — the last cannot happen on a drawn
 // instance, which always has its planted solution).
-function rowSolve(p, stepCap, deadline) {
+function rowSolve(p, stepCap) {
   const { W, H, rowClues, colClues } = p;
   const tables = colClues.map((c) => columnTables(c, H));
   const colState = new Int32Array(W); // packed (b * stride + r), all zero
@@ -770,7 +899,7 @@ function rowSolve(p, stepCap, deadline) {
     // Generate row y cell by cell. j: blocks closed; run: open run length.
     function gen(x, j, run) {
       if (aborted) return false;
-      if (++steps > stepCap || ((steps & 8191) === 0 && Date.now() > deadline)) {
+      if (++steps > stepCap) {
         aborted = true;
         return false;
       }
@@ -833,10 +962,10 @@ function rowSolve(p, stepCap, deadline) {
 
 // rowSolve works on whichever orientation makes the generation rows shorter:
 // it transposes the puzzle when width > height and transposes the answer back.
-function rowSolveEntry(p, stepCap, deadline) {
-  if (p.W <= p.H) return rowSolve(p, stepCap, deadline);
+function rowSolveEntry(p, stepCap) {
+  if (p.W <= p.H) return rowSolve(p, stepCap);
   const t = { W: p.H, H: p.W, rowClues: p.colClues, colClues: p.rowClues };
-  const g = rowSolve(t, stepCap, deadline);
+  const g = rowSolve(t, stepCap);
   if (!g) return null;
   const out = new Int8Array(p.W * p.H);
   for (let y = 0; y < p.H; y++) {
@@ -875,38 +1004,64 @@ function gridText(p, grid) {
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Deterministic work budgets, counted in line solves (probing search) and in
-// row-generation steps (row-sequential search). Every puzzle gets the same
-// line budget — the medium puzzles are the ones that spend it, and a
-// proportional share would short-change exactly them. The wall clock is a
-// brake only: the whole run aims to stop by 52 s of the 60 s budget, and each
-// puzzle also gets a wall slice proportional to its area (floored and capped)
-// so one hard puzzle cannot starve the rest; the counted budgets are sized
-// to run out first on an unshared CPU.
+// Count line solves, row-generation steps, projection sweeps and DFS nodes.
 const TOTAL_LINE_BUDGET = 1_300_000;
 const LINE_BUDGET_PER_PUZZLE = 130_000;
-const WALL_BRAKE_MS = 52_000;
-
-const startedAt = Date.now();
-const deadline = startedAt + WALL_BRAKE_MS;
 
 const ids = readdirSync(INPUT_DIR).sort();
 const puzzles = ids.map((id) => ({ id, p: readPuzzle(readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8')) }));
 // Small puzzles first: their points are banked before the big ones spend budget.
 // (Output order on disk does not matter; each answer lands in its own directory.)
 const order = puzzles.slice().sort((a, b) => a.p.W * a.p.H - b.p.W * b.p.H || (a.id < b.id ? -1 : 1));
-const totalArea = order.reduce((s, e) => s + e.p.W * e.p.H, 0);
 const shared = new Budget(TOTAL_LINE_BUDGET);
 
+const pendingBeliefSearch = [];
 for (const { id, p } of order) {
   const area = p.W * p.H;
   const budget = new Budget(Math.min(LINE_BUDGET_PER_PUZZLE, shared.left));
   const stepCap = Math.min(8_000_000, Math.max(200_000, area * 1500));
-  const sliceMs = Math.min(20_000, Math.max(6_000, Math.floor((WALL_BRAKE_MS * area) / totalArea)));
-  const puzzleDeadline = Math.min(deadline, Date.now() + sliceMs);
   const before = budget.used;
-  const { grid } = solvePuzzle(p, budget, puzzleDeadline, stepCap);
+  const { grid, solved, columnGrid } = solvePuzzle(p, budget, stepCap);
+  if (!solved && columnGrid) pendingBeliefSearch.push({ id, p, grid, columnGrid });
   shared.spend(budget.used - before);
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), gridText(p, grid));
+}
+
+// Widen the unlocked neighborhood around disagreement cells until exact
+// propagation admits a branch. Agreement within it remains a soft prior.
+function repairWithBelief(p, grid, columnGrid) {
+  const { W, H } = p;
+  const conflicts = [];
+  const guide = new Float64Array(grid.length);
+  for (let i = 0; i < grid.length; i++) {
+    const filled = grid[i] === FILLED;
+    if (Number(filled) !== columnGrid[i]) {
+      conflicts.push(i);
+      guide[i] = 0.5;
+    } else {
+      guide[i] = filled ? 0.72 : 0.28;
+    }
+  }
+  for (const radius of [2, 4, 6, 8, 10, 12]) {
+    const start = grid.slice();
+    for (const cell of conflicts) {
+      const x = cell % W;
+      const y = (cell / W) | 0;
+      for (let row = Math.max(0, y - radius); row <= Math.min(H - 1, y + radius); row++) {
+        start.fill(UNKNOWN, row * W + Math.max(0, x - radius), row * W + Math.min(W, x + radius + 1));
+      }
+    }
+    if (!start.some(value => value !== UNKNOWN)) break;
+    const found = bpSearch(p, 256, start, guide);
+    if (found) return found;
+  }
+  return null;
+}
+
+for (const { id, p, grid, columnGrid } of pendingBeliefSearch) {
+  const found = repairWithBelief(p, grid, columnGrid) ?? bpSearch(p, 24_000);
+  if (found && verify(p, found)) {
+    writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), gridText(p, found));
+  }
 }
