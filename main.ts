@@ -663,7 +663,7 @@ function bpSearch(p, nodeCap, initial, guide) {
   const cols = new Uint8Array(W).fill(1);
   // A branch still runs exact propagation to a fixed point. Cap the search
   // by nodes, with a separate, generous ceiling on total line work.
-  const budget = new Budget(nodeCap * (W + H));
+  const budget = new Budget(Math.min(nodeCap * (W + H), 200000));
   const lines = p.rowClues.map((clue, y) => ({ clue, start: y * W, step: 1, length: W }))
     .concat(p.colClues.map((clue, x) => ({ clue, start: x, step: W, length: H })));
   const capacity = Math.max(...lines.map(({ clue, length }) => (clue.length + 1) * (length + 1)));
@@ -741,7 +741,7 @@ function bpSearch(p, nodeCap, initial, guide) {
       uncertainty[i] = Math.abs(filled / (filled + empty) - 0.5);
       ranked.push(i);
     }
-    ranked.sort((a, b) => uncertainty[a] - uncertainty[b] || a - b);
+    ranked.sort((a, b) => uncertainty[b] - uncertainty[a] || a - b);
     return ranked;
   }
 
@@ -754,10 +754,10 @@ function bpSearch(p, nodeCap, initial, guide) {
     if (status !== 'stuck') return null;
     // Reuse the parent messages between refreshes. Exact propagation above
     // still processes every branch to a fixed point, including contradictions.
-    const refresh = depth === 0 || (nodes & 63) === 0;
+    const refresh = depth === 0 || (nodes & 15) === 0;
     const rowMessage = refresh ? rowPrior.slice() : rowPrior;
     const colMessage = refresh ? colPrior.slice() : colPrior;
-    const ranking = refresh ? rankCells(grid, rowMessage, colMessage, depth === 0 ? 8 : 1) : parentRanking;
+    const ranking = refresh ? rankCells(grid, rowMessage, colMessage, depth === 0 ? 8 : 2) : parentRanking;
     if (!ranking) return null;
     let index = refresh ? 0 : nextIndex;
     while (index < ranking.length && grid[ranking[index]] !== UNKNOWN) index++;
@@ -787,10 +787,109 @@ function bpSearch(p, nodeCap, initial, guide) {
   return found;
 }
 
+
+// ---------------------------------------------------------------------------
+// BP decimation: loopy belief propagation with exact per-line DP messages
+// (beliefLine) gives near-certain marginals on these puzzles (only a few
+// dozen cells sit near 0.5). Fix every cell beyond 0.99 confidence, run exact
+// propagation, refresh BP on the reduced problem, repeat; finish the small
+// remainder with probing DFS. All budgets are fixed counts: no clock, no
+// randomness. Returns null on any contradiction or budget exhaustion, so the
+// caller falls back to the agreement search unchanged.
+// ---------------------------------------------------------------------------
+function bpDecimateSolve(p) {
+  const { W, H } = p;
+  const size = W * H;
+  const budget = new Budget(60000);
+  const lines = p.rowClues.map((clue, y) => ({ clue, start: y * W, step: 1, length: W }))
+    .concat(p.colClues.map((clue, x) => ({ clue, start: x, step: W, length: H })));
+  const capacity = Math.max(...lines.map(({ clue, length }) => (clue.length + 1) * (length + 1)));
+  const maxLength = Math.max(W, H);
+  const scratch = {
+    forward: new Float64Array(capacity), backward: new Float64Array(capacity),
+    weights: new Float64Array(capacity), white: new Float64Array(maxLength),
+    black: new Float64Array(maxLength), emptyMass: new Float64Array(maxLength),
+    filledDelta: new Float64Array(maxLength + 1),
+  };
+  const rowCells = new Int8Array(W);
+  const colCells = new Int8Array(H);
+  const incoming = new Float64Array(maxLength);
+  const outgoing = new Float64Array(maxLength);
+  const grid = new Int8Array(size);
+  const rowMsg = new Float64Array(size).fill(0.5);
+  const colMsg = new Float64Array(size).fill(0.5);
+
+  function bpSweep(damp) {
+    for (let l = 0; l < lines.length; l++) {
+      const { clue, start, step, length } = lines[l];
+      const isRow = l < H;
+      const cells = isRow ? rowCells : colCells;
+      const source = isRow ? colMsg : rowMsg;
+      const target = isRow ? rowMsg : colMsg;
+      let unknown = 0;
+      for (let i = 0, at = start; i < length; i++, at += step) {
+        cells[i] = grid[at];
+        incoming[i] = source[at];
+        unknown += Number(cells[i] === UNKNOWN);
+      }
+      if (unknown === 0) continue;
+      if (!beliefLine(clue, cells, incoming, outgoing, scratch)) return false;
+      for (let i = 0, at = start; i < length; i++, at += step) {
+        if (cells[i] !== UNKNOWN) continue;
+        const pr = Math.max(0.001, Math.min(0.999, outgoing[i]));
+        target[at] = damp * target[at] + (1 - damp) * pr;
+      }
+    }
+    return true;
+  }
+
+  function marginals() {
+    const m = new Float64Array(size);
+    for (let i = 0; i < size; i++) {
+      if (grid[i] !== UNKNOWN) { m[i] = grid[i] === FILLED ? 1 : 0; continue; }
+      const f = rowMsg[i] * colMsg[i];
+      const e = (1 - rowMsg[i]) * (1 - colMsg[i]);
+      m[i] = f / (f + e);
+    }
+    return m;
+  }
+
+  for (let s = 0; s < 40; s++) if (!bpSweep(0.3)) return null;
+  let lastStatus = 'stuck';
+  for (let round = 0; round < 8; round++) {
+    const m = marginals();
+    let changed = 0;
+    for (let i = 0; i < size; i++) {
+      if (grid[i] !== UNKNOWN) continue;
+      if (m[i] > 0.99) { grid[i] = FILLED; changed++; }
+      else if (m[i] < 0.01) { grid[i] = EMPTY; changed++; }
+    }
+    const rows = new Uint8Array(H).fill(1);
+    const cols = new Uint8Array(W).fill(1);
+    lastStatus = propagate(p, grid, rows, cols, budget, true);
+    if (lastStatus === 'solved') return { grid, solved: true };
+    if (lastStatus !== 'stuck') return null;
+    if (changed === 0) break;
+    rowMsg.fill(0.5);
+    colMsg.fill(0.5);
+    for (let s = 0; s < 20; s++) if (!bpSweep(0.3)) return null;
+  }
+  if (lastStatus !== 'stuck') return null;
+  const g2 = grid.slice();
+  const st2 = probe(p, g2, budget);
+  if (st2 === 'solved') return { grid: g2, solved: true };
+  if (st2 !== 'stuck') return null;
+  const found = dfs(p, g2, budget);
+  if (found) return { grid: found, solved: true };
+  return null;
+}
+
 // Search agreement on large instances and use row generation and probing
 // on smaller ones. Every solver has fixed work limits.
 function solvePuzzle(p, budget, stepCap) {
   if (p.W * p.H >= 3000) {
+    const dec = bpDecimateSolve(p);
+    if (dec && dec.solved) return dec;
     return agreementSearch(p, 1000003 + p.W * 131 + p.H * 17, p.W * p.H < 4200 ? 31 : 11);
   }
   const viaRows = rowSolveEntry(p, stepCap);
@@ -808,6 +907,10 @@ function solvePuzzle(p, budget, stepCap) {
   if (status !== 'stuck') return { grid, solved: false };
   const found = dfs(p, grid, budget);
   if (found) return { grid: found, solved: true };
+  // Last resort for the small path: BP-guided DFS with most-confident-first
+  // branching (its own fixed line budget; never touches the shared budget).
+  const viaBp = bpSearch(p, 24000);
+  if (viaBp) return { grid: viaBp, solved: true };
   return { grid, solved: false };
 }
 
